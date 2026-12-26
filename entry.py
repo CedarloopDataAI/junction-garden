@@ -5,8 +5,9 @@ Input consists exclusively of peaks and weighted points. Coordinates are in km.
 
 The topology pass trades track length for catchment mass, short trips and
 redundancy. A second pass moves the geometry while preserving the terminals.
-A final pass adds short connections through dense neighborhoods. Trials differ
-in their weights and fixed seeds.
+Each trial adds short connections through dense neighborhoods. The most
+promising trials get a second search that accounts for the paths that use
+each segment and the cuts that strand a terminal. All seeds are fixed.
 """
 
 import itertools
@@ -21,6 +22,7 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import Delaunay, QhullError, cKDTree
 from scipy.spatial.distance import cdist
 from shapely import MultiLineString, get_parts, node
+from shapely.errors import GEOSException
 
 
 def city_data(d):
@@ -106,8 +108,7 @@ def bridge_cost(dist, neighbor, degree, tin, low, parent, progress, stack):
             b = parent[a]
             if low[a] > tin[b]:
                 loss += dist[a, b]
-            if low[a] < low[b]:
-                low[b] = low[a]
+            low[b] = min(low[b], low[a])
             at -= 1
             continue
         b = neighbor[a, progress[a]]
@@ -115,8 +116,7 @@ def bridge_cost(dist, neighbor, degree, tin, low, parent, progress, stack):
         if b == parent[a]:
             continue
         if tin[b] != -1:
-            if tin[b] < low[a]:
-                low[a] = tin[b]
+            low[a] = min(low[a], tin[b])
         else:
             parent[b] = a
             low[b] = tin[b] = count
@@ -138,8 +138,7 @@ def average_trip(dist, unit, work):
             if x < 1e5 and k != i:
                 for j in range(n):
                     z = x + work[k, j]
-                    if z < work[i, j]:
-                        work[i, j] = z
+                    work[i, j] = min(work[i, j], z)
     total = 0.0
     for i in range(n):
         for j in range(i + 1, n):
@@ -540,7 +539,7 @@ def serialize(V, E, n):
     return {"nodes": pts, "links": sorted(edges), "peaks": ids[:n]}
 
 
-def junctions(V, E, n):
+def split_crossings(V, E, n):
     """Split crossings at a shared vertex. Preserve stops at the actual peaks."""
     segments = V[E]
     chosen = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=1) > 0
@@ -685,6 +684,314 @@ def split_forks(V, E, weight):
     return np.asarray(points), np.asarray(links, dtype=np.int64)
 
 
+def junctions(V, E, n):
+    """Retry coincident bends at a coarser precision, keeping all real peaks exact."""
+    try:
+        return split_crossings(V, E, n)
+    except GEOSException:
+        precise = V.copy()
+        precise[n:] = np.round(precise[n:], 8)
+        try:
+            return split_crossings(precise, E, n)
+        except GEOSException:
+            # Preserve the connections we have, without a new transfer at
+            # an apparent crossing, if the intersection remains ambiguous.
+            compact = serialize(precise, E, n)
+            return np.asarray(compact["nodes"]), np.asarray(
+                compact["links"], dtype=np.int64
+            )
+
+
+def responsibilities(V, E, fixed, unit):
+    """Upper bounds on detour after a move, one coefficient per segment.
+
+    Holding today's paths fixed makes their weighted sum linear in edge
+    length. After an edit the true shortest paths can only do better.
+    Mark just those bridges with at least one peak on either side.
+    """
+    import networkx as nx
+
+    n = len(V)
+    length = np.linalg.norm(V[E[:, 1]] - V[E[:, 0]], axis=1)
+    graph = csr_matrix((length, E.T), shape=(n, n))
+    _, prev = dijkstra(
+        graph, indices=np.arange(fixed), directed=False, return_predecessors=True
+    )
+    index = {tuple(sorted(e)): j for j, e in enumerate(E)}
+    use = np.zeros(len(E))
+    for root in range(fixed):
+        for target in range(root):
+            u = target
+            while u != root:
+                v = int(prev[root, u])
+                if v < 0:
+                    raise ValueError("detached stop")
+                use[index[min(u, v), max(u, v)]] += (
+                    unit[root, target] + unit[target, root]
+                )
+                u = v
+    critical = np.zeros(len(E))
+    g = nx.Graph()
+    g.add_edges_from(E.tolist())
+    for a, b in list(nx.bridges(g)):
+        g.remove_edge(a, b)
+        left = sum(x < fixed for x in nx.node_connected_component(g, a))
+        critical[index[min(a, b), max(a, b)]] = 0 < left < fixed
+        g.add_edge(a, b)
+    return use, critical, length
+
+
+@njit
+def bend_cost(length, served, detour, bridge, serve, travel_cap, cut_cap, price):
+    return (
+        length
+        + price * max(0.0, serve - served)
+        + 1060 * max(detour - travel_cap, 0.0)
+        + 2.3 * max(bridge - length * cut_cap, 0.0)
+    )
+
+
+@njit
+def relax_corridors(
+    V,
+    E,
+    fixed,
+    offset,
+    X,
+    w,
+    use,
+    critical,
+    serve,
+    travel_cap,
+    cut_cap,
+    price,
+    seed,
+    cycles,
+    radius,
+):
+    """Rebalance overlapping catchments. Move a bend or a whole segment."""
+    np.random.seed(seed)
+    count = len(V)
+    if count <= fixed:
+        return V.copy()
+    start = np.zeros(count + 1, dtype=np.int64)
+    for a, b in E:
+        start[a + 1] += 1
+        start[b + 1] += 1
+    for a in range(count):
+        start[a + 1] += start[a]
+    link = np.empty(2 * len(E), dtype=np.int64)
+    ends = start.copy()
+    detour = bridge = 0.0
+    for j in range(len(E)):
+        a, b = E[j]
+        link[ends[a]] = j
+        link[ends[b]] = j
+        ends[a] += 1
+        ends[b] += 1
+        length = math.hypot(V[a, 0] - V[b, 0], V[a, 1] - V[b, 1])
+        detour += length * use[j]
+        bridge += length * critical[j]
+    hit, length, served = footprint(V, E, offset, X, w)
+    val = bend_cost(length, served, detour, bridge, serve, travel_cap, cut_cap, price)
+    best = V.copy()
+    record = val
+    for i in range(cycles):
+        a = np.random.randint(fixed, count)
+        if start[a] == ends[a]:
+            continue
+        j = link[np.random.randint(start[a], ends[a])]
+        b = E[j, 0] + E[j, 1] - a
+        x, y = V[a]
+        u, v = V[b]
+        frac = i / cycles
+        mag = radius * math.exp(-4.9 * frac)
+        temp = 0.092 * radius * math.exp(-6.4 * frac)
+        choice = np.random.random()
+        move_b = choice < 0.21 and b >= fixed
+        dx, dy = mag * np.random.randn(), mag * np.random.randn()
+        if choice > 0.70:
+            # Move toward a neighbor, a shared centroid, or a point on
+            # the direct line between the two adjacent vertices.
+            tx, ty = u, v
+            deg = ends[a] - start[a]
+            if deg > 1 and choice > 0.81:
+                tx = ty = 0.0
+                for h in range(start[a], ends[a]):
+                    t = link[h]
+                    q = E[t, 0] + E[t, 1] - a
+                    tx += V[q, 0]
+                    ty += V[q, 1]
+                tx /= deg
+                ty /= deg
+            f = np.random.random()
+            if choice > 0.92:
+                f = 1.0
+            dx, dy = (tx - x) * f, (ty - y) * f
+        if not (abs(x + dx) <= 30.45 and abs(y + dy) <= 30.45):
+            continue
+        if move_b and (abs(u + dx) > 30.45 or abs(v + dy) > 30.45):
+            continue
+        # The two endpoint stars share exactly one edge. Apply each edge once.
+        nl, ns, nd, nb = length, served, detour, bridge
+        for side in range(1 + int(move_b)):
+            r = a if side == 0 else b
+            rx, ry = V[r]
+            for h in range(start[r], ends[r]):
+                t = link[h]
+                if side and t == j:
+                    continue
+                q = E[t, 0] + E[t, 1] - r
+                qx, qy = V[q]
+                same = move_b and t == j
+                sx = qx + dx if same else qx
+                sy = qy + dy if same else qy
+                dl = math.hypot(sx - rx - dx, sy - ry - dy) - math.hypot(
+                    qx - rx, qy - ry
+                )
+                nl += dl
+                nd += use[t] * dl
+                nb += critical[t] * dl
+                ns -= corridor(rx, ry, qx, qy, -1, hit, offset, X, w)
+                ns += corridor(rx + dx, ry + dy, sx, sy, 1, hit, offset, X, w)
+        nxt = bend_cost(nl, ns, nd, nb, serve, travel_cap, cut_cap, price)
+        if nxt <= val or nxt - val < -temp * math.log(max(1e-16, np.random.random())):
+            V[a, 0], V[a, 1] = x + dx, y + dy
+            if move_b:
+                V[b, 0], V[b, 1] = u + dx, v + dy
+            length, served, detour, bridge, val = nl, ns, nd, nb, nxt
+            if val < record:
+                best[:] = V
+                record = val
+        else:
+            for side in range(1 + int(move_b)):
+                r = a if side == 0 else b
+                rx, ry = V[r]
+                for h in range(start[r], ends[r]):
+                    t = link[h]
+                    if side and t == j:
+                        continue
+                    q = E[t, 0] + E[t, 1] - r
+                    qx, qy = V[q]
+                    same = move_b and t == j
+                    sx = qx + dx if same else qx
+                    sy = qy + dy if same else qy
+                    corridor(rx + dx, ry + dy, sx, sy, -1, hit, offset, X, w)
+                    corridor(rx, ry, qx, qy, 1, hit, offset, X, w)
+    return best
+
+
+def divide(V, E, span):
+    """Provide a long segment with additional possible bends."""
+    points, edges = list(V), []
+    for a, b in E:
+        d = V[b] - V[a]
+        parts = max(1, int(0.65 + np.linalg.norm(d) / span))
+        last = a
+        for i in range(1, parts):
+            edges.append((last, len(points)))
+            last = len(points)
+            points.append(V[a] + (i / parts) * d)
+        edges.append((last, b))
+    return np.array(points), np.asarray(edges, dtype=np.int64)
+
+
+def free_ends(V, E, n, spatial, target):
+    """Take old, low-yield feeder ends out of the way before a larger revision."""
+    hit, _, raw = footprint(V, E, *spatial)
+    deg = np.bincount(E.ravel(), minlength=len(V))
+    active = np.ones(len(E), dtype=bool)
+    for charge in (650, 390):
+        for _ in range(18):
+            edited = False
+            for j, (a, b) in enumerate(E):
+                if not active[j] or not (
+                    (a >= n and deg[a] == 1) or (b >= n and deg[b] == 1)
+                ):
+                    continue
+                x, y = V[a]
+                p, q = V[b]
+                loss = corridor(x, y, p, q, -1, hit, *spatial)
+                if (
+                    raw - loss > target - 0.023
+                    and math.hypot(p - x, q - y) > charge * loss
+                ):
+                    active[j] = False
+                    deg[a] -= 1
+                    deg[b] -= 1
+                    raw -= loss
+                    edited = True
+                else:
+                    corridor(x, y, p, q, 1, hit, *spatial)
+            if not edited:
+                break
+    return junctions(V, E[active], n)
+
+
+def rank_of(V, E, n, unit, spatial, target, goal, branch):
+    use, critical, costs = responsibilities(V, E, n, unit)
+    total = costs.sum()
+    stretch = use @ costs
+    risk = (critical @ costs) / total
+    cover = footprint(V, E, *spatial)[2]
+    return (
+        (
+            total
+            + 2600 * max(target - cover, 0)
+            + 1320 * max(0.0, stretch - goal)
+            + 14 * (stretch - goal)
+            + 325 * max(0.0, risk - (branch * 1.30 + 0.017))
+        ),
+        stretch,
+        risk,
+    )
+
+
+def tidy(V, E, n, unit, spatial, target, goal, branch, seed):
+    """Alternate between free moves and angular changes in well served areas."""
+    value, detour, cut = rank_of(V, E, n, unit, spatial, target, goal, branch)
+    detour_limit = max(goal, detour)
+    cut_limit = min(cut, branch * 1.30 + 0.017)
+    for step, (span, rad, price, cycles) in enumerate(
+        [
+            (1.58, 0.85, 1250.0, 390000),
+            (1.28, 0.95, 1390.0, 460000),
+            (1.12, 0.46, 1750.0, 490000),
+            (0.94, 0.14, 2120.0, 365000),
+            (0.83, 0.065, 2350.0, 370000),
+            (0.55, 0.023, 2600.0, 225000),
+        ]
+    ):
+        v, e = V, E
+        if step in (0, 2):
+            v, e = free_ends(v, e, n, spatial, target)
+            v, e = split_forks(v, e, 0.165 if step == 0 else 0.47)
+        v, e = divide(v, e, span)
+        use, critical, _ = responsibilities(v, e, n, unit)
+        v = relax_corridors(
+            v,
+            e,
+            n,
+            *spatial,
+            use,
+            critical,
+            target,
+            detour_limit,
+            cut_limit,
+            price,
+            seed + step,
+            cycles,
+            rad,
+        )
+        v, e = junctions(v, e, n)
+        v, e = feeders(v, e, *spatial, target)
+        v, e = junctions(v, e, n)
+        quality, stretch, cut = rank_of(v, e, n, unit, spatial, target, goal, branch)
+        if quality < value and stretch <= detour_limit + 0.0001:
+            V, E, value = v, e, quality
+    return V, E
+
+
 def recipe(
     P, X, w, dx, pop, options, spatial, trial, target, weight, stretch, branch, goal
 ):
@@ -742,18 +1049,35 @@ def design(d):
     spatial = buckets(X, w)
     pop = sum(q[2] for q in d["people"]) * 1.0e-6
     target, branch, goal = limits(P, X, w, dx, pop)
-    best = None
-    best_length = np.inf
-    for trial, (weight, stretch) in enumerate(
-        (
-            (0.86, 1.30),
-            (1.12, 1.327),
-            (0.69, 1.36),
-            (1.06, 1.385),
-            (0.78, 1.303),
-            (0.97, 1.348),
-        )
-    ):
+    trials = [
+        (0.86, 1.30),
+        (1.12, 1.327),
+        (0.69, 1.36),
+        (1.06, 1.385),
+        (0.78, 1.303),
+        (0.97, 1.348),
+        (1.18, 1.35),
+        (0.43, 1.373),
+        (0.78, 1.396),
+        (0.93, 1.312),
+        (0.68, 1.314),
+        (0.60, 1.359),
+        (0.81, 1.355),
+        (1.1, 1.302),
+        (0.84, 1.373),
+        (0.56, 1.338),
+        (0.64, 1.408),
+        (0.65, 1.368),
+    ]
+    unit = options[3]
+
+    def quality(layout):
+        return rank_of(*layout, n, unit, spatial, target, goal, branch)[0]
+
+    # Compare a fixed set of cost weights and detour limits.
+    # Save the slower corridor optimisation for four close contenders.
+    candidates = []
+    for trial, (weight, stretch) in enumerate(trials):
         v, e = recipe(
             P,
             X,
@@ -769,13 +1093,18 @@ def design(d):
             branch,
             goal,
         )
-        _, length, cover = footprint(v, e, *spatial)
-        detour = (travel(v, e, n)[:, :n] * options[3]).sum()
-        score = length + 3000 * max(0.0, target - cover) + 850 * max(0.0, detour - goal)
-        if score < best_length:
-            best_length = score
-            best = serialize(v, e, n)
-    return best
+        candidates.append((v, e))
+    candidates.sort(key=quality)
+    baseline = quality(candidates[0])
+    improved = []
+    for rank, (v, e) in enumerate(candidates[:4]):
+        if quality((v, e)) > baseline + max(13.0, 0.061 * baseline):
+            break
+        improved.append(
+            tidy(v, e, n, unit, spatial, target, goal, branch, 10593 + 41 * rank)
+        )
+    v, e = min(improved, key=quality)
+    return serialize(v, e, n)
 
 
 if __name__ == "__main__":
