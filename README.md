@@ -1,12 +1,12 @@
 # Junction Garden
 
-Practice score 53.0. All five cities passed all three tests. Cedarloop Data AI built this entry with OpenAI Codex.
+Practice score 51.9. All five cities passed all three tests. Cedarloop Data AI built Junction Garden with OpenAI Codex.
 
-I try 18 track layouts, weighting the people a line reaches against the extra distance passengers travel and the length of track exposed to single breaks. For up to four promising layouts I move bends and whole segments, using the trips through each segment to estimate the cost of moving it.
+I use the spread of the population and the gaps between dense neighbourhoods to decide how much coverage, directness and redundancy to aim for. I grow 34 networks and refine up to six, using the trips through each piece of track to estimate the cost of moving it.
 
-The biggest saving came from sharing the first part of a route and comparing alternative layouts, which cut the five-city total from 2,045.0 to 1,891.3 km. Refining the routes in this version saved another 34.1 km.
+Sharing the first part of a route and comparing layouts cut the practice total from 2,045.0 to 1,891.3 km. Adjusting bends and service targets in later versions brought it to 1,821.3 km.
 
-A real railway may reach more people than my target in a dense city. If only a few peaks have stations, the trips between those particular stops may take a longer detour than the average I optimise.
+The model can underestimate the reach of a dense rail system in a spread-out city. Short detours averaged over all peaks can also hide a long trip between two of the few peaks that have stations.
 
 ## Run the entry
 
@@ -32,10 +32,16 @@ Each run uses fixed seeds and a fixed number of trials. The code receives just t
 
 | City | Track in km | People near a line | Mean detour | Cut-off share | Score |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Berlin | 328.5 | 70.80% | 1.3495 | 2.95% | 35.6 |
-| Madrid | 378.8 | 74.30% | 1.3279 | 1.99% | 53.3 |
-| Seoul | 504.6 | 74.30% | 1.3737 | 2.24% | 45.8 |
-| Vienna | 313.6 | 69.30% | 1.4287 | 13.46% | 51.5 |
-| Warsaw | 331.7 | 65.71% | 1.3316 | 17.80% | 78.8 |
+| Berlin | 314.9 | 66.77% | 1.3623 | 2.68% | 34.1 |
+| Madrid | 378.6 | 74.56% | 1.3915 | 1.79% | 53.3 |
+| Seoul | 501.8 | 74.61% | 1.3828 | 2.13% | 45.6 |
+| Vienna | 306.1 | 69.10% | 1.4434 | 18.23% | 50.3 |
+| Warsaw | 319.9 | 60.42% | 1.3555 | 17.82% | 76.0 |
+
+## How far the result travels
+
+I used the kit's city builder to compare the [previous entry](https://github.com/CedarloopDataAI/junction-garden/tree/477d002d6dc0808494de415c2e2debdb22ed0373) with this version in additional cities. For the 28 outside the practice set with between three and thirteen million residents in the box, the previous program passed all three tests in 24 and averaged 95.1. This version passed in 28 and averaged 69.3. I used these results to tune the service targets, so this is development data. The five final cities remain unknown.
+
+To choose the targets, the program estimates how much area holds 70% of residents and how many live close to the origin or near the outskirts. A minimum spanning tree of the peaks measures how much long, sparsely connected territory the routes must cross. Continuous weights adjust the trade-off between covering a compact core and paying for long suburban loops. Only the external scorer sees the reference tracks and station locations.
 
 Smaller scores are better. The five practice cities are separate from the final round. Population data come from WorldPop 2020, UN-adjusted, under CC BY 4.0. Reference railways come from OpenStreetMap contributors under the ODbL. The repository contains no city data.

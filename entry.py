@@ -270,12 +270,12 @@ def tour(
             # A cheap bound precludes most expensive distance recomputations.
             temp = 2.45 * math.exp(-4.6 * turn / steps)
             cutoff = energy - temp * math.log(max(1.0e-18, np.random.random()))
-            base = length - factor * gain + 0.09 * risk_length
+            base = length - factor * gain + 0.05 * risk_length
             if base < cutoff + 8:
                 stretch = average_trip(dist, unit, work)
                 cost = (
                     base
-                    + 58 * (stretch - goal)
+                    + 39 * (stretch - goal)
                     + 1400 * max(0.0, stretch - goal) ** 1.3
                 )
                 if cost < cutoff:
@@ -619,23 +619,91 @@ def shortcut(V, E, n, unit, stretch):
 
 
 def limits(P, X, w, dx, pop):
-    """Set design margins from population, concentration and long gaps between peaks."""
-    area = np.searchsorted(np.cumsum(-np.sort(-w)), 0.7) * dx
-    # Long outskirts eat into the budget first. In a thin, lightly populated
-    # catchment, short terminal branches use less material than an outer belt.
+    """Service margins from the concentration and spread of residents.
+
+    Long gaps in a dispersed region make a complete outer ring expensive.
+    A compact centre, or a continuous urban area with millions of journeys
+    starting near the centre, needs more of its residents close to a line.
+    """
     from scipy.sparse.csgraph import minimum_spanning_tree
 
+    area = np.searchsorted(np.cumsum(-np.sort(-w)), 0.70) * dx
+    distances = np.einsum("ij,ij->i", X, X)
+    inner = w[distances < 10.0**2].sum()
+    outside = w[distances > 21.0**2].sum()
     line = minimum_spanning_tree(cdist(P, P))
-    remoteness = np.clip(np.sum(np.maximum(line.data - 8.0, 0.0)) / 22.0, 0.0, 1.0)
-    sparse = np.clip((5.25 - pop) / 2.4, 0.0, 1.0)
-    size = np.clip((pop - 3.8) / 2.0, 0.0, 1.0)
-    branch = 0.020 + 0.157 * remoteness * sparse
-    stretch = 1.364 + 0.060 * sparse
-    coverage = (
-        0.693
-        + 0.05 * size
-        - 0.045 * sparse * remoteness * np.clip((area - 330) / 225.0, 0.0, 1.0)
+
+    def unit(z):
+        return min(1.0, max(0.0, z))
+
+    far = unit(np.sum(np.maximum(line.data - 8.0, 0.0)) / 21.0)
+    diffuse = unit((area - 480.0) / 256.0)
+    outer = unit((outside - 0.20) / 0.17)
+    offcentre = unit((0.27 - inner) / 0.16)
+    large = unit((pop - 3.60) / 2.37)
+    small = unit((5.65 - pop) / 2.80)
+    metro = (
+        unit((pop - 7.0) / 3.8) * unit((0.34 - outside) / 0.103) * (1 - 0.87 * far**2)
     )
+    medium = unit((15.0 - pop) / 5.0)
+    core = unit((425.0 - area) / 150.0) * unit((inner - 0.32) / 0.18)
+    boost = 0.077 * unit((pop - 3.25) / 1.15) * core * (1 - 0.64 * far**2)
+    # A compact population cluster on each side of a long gap needs a
+    # different network from an unbroken belt of suburbs.
+    separation = far * unit((665 - area) / 202)
+    local = small * small + separation * (1 - small * small)
+    # Long trips into a dense centre are different from the same distances
+    # inside a set of small towns. Keep more service along those spokes.
+    radial = unit((inner - 0.31) / 0.12) * diffuse
+    suburban = offcentre * outer * unit((0.285 - inner) / 0.084)
+    satellite = unit((8.0 - pop) / 3.3) * unit((outside - 0.23) / 0.12)
+    megacity = unit((pop - 9.2) / 2.8) * unit((0.405 - outside) / 0.068)
+    # A small high-density island can put most residents relatively close
+    # to the terminals before any track has been laid.
+    compact = unit((305.0 - area) / 152.0) * unit((pop - 4.25) / 2.4)
+    relief = (
+        (
+            diffuse * (0.104 - 0.044 * large)
+            + 0.031 * far * unit((area - 350.0) / 170.0)
+            + 0.036 * outer
+            + 0.042 * offcentre
+        )
+        * (1 - 0.63 * radial)
+        + 0.082 * separation**2 * unit((pop - 2.8) / 0.95)
+        + 0.055 * small**2 * far * unit((area - 340.0) / 155.0) * (1 - diffuse)
+        + 0.040 * suburban * (1 - 0.90 * diffuse)
+        + 0.115
+        * outer
+        * unit((0.269 - inner) / 0.063)
+        * (1 - satellite)
+        * unit((outside - 0.33) / 0.05)
+    )
+    coverage = max(0.47, 0.691 + 0.055 * large + boost - relief * medium)
+    # Where long isolated lines reach large suburbs keep enough
+    # service near both their terminals and the main population.
+    balanced = unit((inner - 0.20) / 0.07)
+    coverage = max(coverage, 0.47 + 0.273 * megacity, 0.47 + 0.151 * large * balanced)
+    coverage = max(coverage, 0.48 + 0.1 * diffuse * unit((pop - 4.7) / 0.7) * satellite)
+    coverage = min(0.826, coverage + (0.820 - coverage) * metro)
+    coverage += (0.892 - coverage) * compact
+    low_access = (0.4 * outer + 0.6 * offcentre) * medium
+    branch = (
+        0.010
+        + 0.124 * local * far * (1 - 0.96 * diffuse**0.48)
+        + 0.062 * low_access * (1 - diffuse**0.55)
+        + 0.014 * small
+        + 0.102 * compact
+        + 0.079
+        * outer
+        * unit((0.30 - inner) / 0.11)
+        * (1 - megacity)
+        * (1 - satellite)
+        * unit((outside - 0.32) / 0.05)
+    ) * (1 - 0.68 * metro)
+    branch += 0.068 * small**4 * far + 0.052 * compact
+    stretch = 1.379 + 0.071 * local + 0.055 * low_access - 0.047 * metro
+    stretch += 0.087 * compact + 0.045 * suburban * (1 - megacity)
+    stretch -= 0.039 * megacity * (1 - metro)
     return coverage, branch, stretch
 
 
@@ -1069,13 +1137,19 @@ def design(d):
         (0.64, 1.408),
         (0.65, 1.368),
     ]
+    # Try some lower-priced catchments and longer journeys. The
+    # geometric search can reconnect lines where they cross in the centre.
+    for i in range(16):
+        proximity = 0.085 + 0.915 * ((7 * i) % 16) / 15.0
+        stretch = goal - 0.042 + 0.098 * ((5 * i) % 16) / 15.0
+        trials.append((proximity, stretch))
     unit = options[3]
 
     def quality(layout):
         return rank_of(*layout, n, unit, spatial, target, goal, branch)[0]
 
     # Compare a fixed set of cost weights and detour limits.
-    # Save the slower corridor optimisation for four close contenders.
+    # Save the slower corridor optimisation for six close contenders.
     candidates = []
     for trial, (weight, stretch) in enumerate(trials):
         v, e = recipe(
@@ -1097,8 +1171,8 @@ def design(d):
     candidates.sort(key=quality)
     baseline = quality(candidates[0])
     improved = []
-    for rank, (v, e) in enumerate(candidates[:4]):
-        if quality((v, e)) > baseline + max(13.0, 0.061 * baseline):
+    for rank, (v, e) in enumerate(candidates[:6]):
+        if quality((v, e)) > baseline + max(13.0, 0.079 * baseline):
             break
         improved.append(
             tidy(v, e, n, unit, spatial, target, goal, branch, 10593 + 41 * rank)
