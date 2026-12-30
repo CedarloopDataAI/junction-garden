@@ -1,47 +1,49 @@
 # Junction Garden
 
-Practice score 51.9. All five cities passed all three tests. Cedarloop Data AI built Junction Garden with OpenAI Codex.
+Practice score 51.0. All five cities passed all three tests. Cedarloop Data AI built Junction Garden with OpenAI Codex.
 
-I use the spread of the population and the gaps between dense neighbourhoods to decide how much coverage, directness and redundancy to aim for. I grow 34 networks and refine up to six, using the trips through each piece of track to estimate the cost of moving it.
+I estimate service targets from the population spread, the distances between peaks and the position of the densest neighbourhood. I grow 34 layouts and refine up to six by sharing approaches, joining crossings and moving bends according to how many trips use them.
 
-Sharing the first part of a route and comparing layouts cut the practice total from 2,045.0 to 1,891.3 km. Adjusting bends and service targets in later versions brought it to 1,821.3 km.
+Sharing track on the approach to busy stops and comparing layouts cut the practice total from 2,045.0 to 1,891.3 km. Refining bends and adjusting service targets brought it down to 1,797.0 km.
 
-The model can underestimate the reach of a dense rail system in a spread-out city. Short detours averaged over all peaks can also hide a long trip between two of the few peaks that have stations.
+A dispersed city with a dense suburban railway could need more coverage than my grid estimate suggests. A low average detour can also hide a long trip between two peaks with stations.
 
-## Run the entry
+## Run it
 
-Use Python 3.12 with NumPy 2.2.6, SciPy 1.15.3, Numba 0.61.2, NetworkX 3.4.2 and Shapely 2.1.1. The [organizer's kit](https://github.com/LordSecretive/beat-the-slime-mould) provides the practice files and scorer.
+The [practice kit](https://github.com/LordSecretive/beat-the-slime-mould) supplies the cities and the scorer. I tested with Python 3.12, NumPy 2.2.6, SciPy 1.15.3, Numba 0.61.2, NetworkX 3.4.2 and Shapely 2.1.1.
 
 ```sh
 python entry.py city.json network.json
 ```
 
-The input contains two arrays. Each member of `people` is an x coordinate, a y coordinate and a population count. Each member of `peaks` is an x and y pair. All distances are in kilometres. The program writes nodes, undirected links and the index of the node assigned to each peak. It reads only the supplied input file. Trial counts and random seeds are fixed.
+To repeat the five-city test, copy `entry.py` into the kit and run `python score.py` there. The program takes only the peaks and population grid as input. All random seeds are fixed.
 
-## How it works
+## Where the track goes
 
-The program starts with a triangulation of the peaks and considers nearby links. It tries removing a link, moving one end, or exchanging two pairs of endpoints. A graph traversal rejects disconnected layouts and counts how much track is vulnerable to a single break. Shortest paths give the average detour, with higher weight on trips between populated areas.
+I start with a triangulation of the peaks and try nearby connections. For each of 34 layouts, the search can remove a link, move an endpoint or exchange two pairs of endpoints. A traversal detects disconnected layouts and counts the track whose failure could cut off a peak. Shortest paths estimate the detours between populated areas.
 
-Each segment covers a strip of population cells. I keep a count of how many segments serve each cell, so two overlapping lines get credit for that cell only once. A grid of two-kilometre squares limits the cost of testing a bend. I split crossings into junctions, merge approaches at acute angles, try shortcuts and add short feeders to serve remaining clusters.
+The program refines up to six promising layouts. Two segments can share an approach to a station, crossings can become junctions and a short feeder can serve an outlying cluster. Each grid cell has a coverage count so a second line serving the same residents earns no extra credit. Moving a bend changes only the counts for the affected strips of land.
 
-For the final pass I trace each trip through the current network. The sum of its weighted distances along the old route is an upper bound on the new shortest distance after an edit that keeps the same links. This lets the search move neighbouring bends together without recomputing all shortest paths at each step. After a pass I recalculate the routes and bridges and keep an improvement only if the resulting network is competitive.
+### What changed
 
-Each run uses fixed seeds and a fixed number of trials. The code receives just the peaks and population grid. It has no access to place names, reference railways or the subset of peaks that count. A real railway design would also have to account for geography, land use and construction cost.
+A city with most residents far from the centre may have one large town near an edge, or several towns on opposite sides. The program now checks how far the population centre has shifted and measures the largest local concentration. It protects service to a displaced core. On widely spaced grids with dispersed residents, it can accept slightly longer journeys to save track. Grid spacing is an empirical proxy and may be misleading in a different dataset.
 
 ## Practice results
 
-| City | Track in km | People near a line | Mean detour | Cut-off share | Score |
+| City | Track in km | Residents near a line | Mean detour | Cut-off share | Score |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Berlin | 314.9 | 66.77% | 1.3623 | 2.68% | 34.1 |
-| Madrid | 378.6 | 74.56% | 1.3915 | 1.79% | 53.3 |
+| Berlin | 305.5 | 65.53% | 1.3917 | 2.10% | 33.1 |
+| Madrid | 373.9 | 74.56% | 1.4032 | 2.54% | 52.6 |
 | Seoul | 501.8 | 74.61% | 1.3828 | 2.13% | 45.6 |
-| Vienna | 306.1 | 69.10% | 1.4434 | 18.23% | 50.3 |
-| Warsaw | 319.9 | 60.42% | 1.3555 | 17.82% | 76.0 |
+| Vienna | 305.4 | 69.10% | 1.4245 | 19.26% | 50.2 |
+| Warsaw | 310.4 | 55.08% | 1.3996 | 17.98% | 73.7 |
 
-## How far the result travels
+The earlier entry scored 51.9 on the same cities. The total length above adds the lengths rounded by the scorer.
 
-I used the kit's city builder to compare the [previous entry](https://github.com/CedarloopDataAI/junction-garden/tree/477d002d6dc0808494de415c2e2debdb22ed0373) with this version in additional cities. For the 28 outside the practice set with between three and thirteen million residents in the box, the previous program passed all three tests in 24 and averaged 95.1. This version passed in 28 and averaged 69.3. I used these results to tune the service targets, so this is development data. The five final cities remain unknown.
+## Development checks
 
-To choose the targets, the program estimates how much area holds 70% of residents and how many live close to the origin or near the outskirts. A minimum spanning tree of the peaks measures how much long, sparsely connected territory the routes must cross. Continuous weights adjust the trade-off between covering a compact core and paying for long suburban loops. Only the external scorer sees the reference tracks and station locations.
+I ran the program on 57 additional city extracts. All 57 passed the three service tests. The mean score was 71.20. On the 36 of those with an earlier run to compare, the mean fell from 72.68 to 67.84. Scores improved in 28, worsened in 7 and stayed level in 1. The longest local run across all 62 cities took 395.4 seconds.
 
-Smaller scores are better. The five practice cities are separate from the final round. Population data come from WorldPop 2020, UN-adjusted, under CC BY 4.0. Reference railways come from OpenStreetMap contributors under the ODbL. The repository contains no city data.
+I used these cities to refine the service targets. The five final cities remain unknown. The reference railways and the stations used for judging are available only to the scorer. A real project would need to account for terrain, construction costs and land use.
+
+The development data use WorldPop 2020 population estimates, UN-adjusted, under CC BY 4.0 and railways from OpenStreetMap contributors under the ODbL. This repository contains only the entry and its documentation.

@@ -704,7 +704,117 @@ def limits(P, X, w, dx, pop):
     stretch = 1.379 + 0.071 * local + 0.055 * low_access - 0.047 * metro
     stretch += 0.087 * compact + 0.045 * suburban * (1 - megacity)
     stretch -= 0.039 * megacity * (1 - metro)
-    return coverage, branch, stretch
+
+    # Long gaps can be a geographical barrier rather than thin demand.
+    # Keep a dense inner grid if most trips start in a large urban core.
+    deep = (
+        unit((pop - 6.5) / 2.15)
+        * unit((0.245 - outside) / 0.068)
+        * unit((inner - 0.32) / 0.092)
+        * unit((550.0 - area) / 145.0)
+    )
+    coverage = max(coverage, 0.48 + 0.322 * deep)
+    branch = min(branch, 0.26 - 0.222 * deep)
+    stretch = min(stretch, 1.54 - 0.155 * deep)
+    # In small towns with widely separated centres, allow a few longer
+    # trips in return for a shorter trunk between those centres.
+    town = unit((small - 0.1) / 0.9)**2 * far * unit((area - 340.0) / 162.0)
+    coverage -= 0.052 * town
+    stretch += 0.034 * town
+    # Saturation in very large networks needs redundancy, even across
+    # relatively long gaps, when the population stays concentrated.
+    network = unit((pop - 10.0) / 4.0) * unit((0.367 - outside) / 0.067)
+    branch = min(branch, 0.35 * (1.0 - network)**2 + 0.0015)
+    # Allow a little more detour on less crowded suburban routes.
+    spare = (
+        unit((area - 495.0) / 119.0)
+        * unit((5.95 - pop) / 1.48)
+        * unit((inner - 0.25) / 0.102)
+        * unit((0.335 - outside) / 0.099)
+    )
+    coverage -= 0.012 * spare
+    stretch += 0.025 * spare
+    # A ring of small, self-contained towns can be served efficiently
+    # even if there is little residential density between them. Compare
+    # near and far catchments around suburban stops to detect this shape.
+    ring = P[np.linalg.norm(P, axis=1) > 10.0]
+    if len(ring):
+        gaps = cdist(ring, X)
+        prominence = ((gaps < 1.62) @ w).sum() / max(1.0e-6, ((gaps < 4.0) @ w).sum())
+    else:
+        prominence = 0.0
+    centres = unit((prominence - 0.215) / 0.038) * unit((4.5 - pop) / 1.14)
+    separated = centres * unit((area - 730.0) / 155.0)
+    coverage = max(coverage, 0.47 + 0.174 * separated)
+    branch = min(branch, 0.24 * (1.0 - separated) + 0.026)
+    compact_towns = (
+        centres * unit((prominence - 0.26) / 0.054)
+        * unit((inner - 0.405) / 0.11)
+    )
+    coverage = max(coverage, 0.47 + 0.230 * compact_towns)
+    # Large, diffuse catchments with no dominant centre. Seek a few
+    # straight interchanges instead of the dense grid a busy core needs.
+    scattered = (
+        unit((outside - 0.31) / 0.065)
+        * unit((0.29 - inner) / 0.08)
+        * unit((0.25 - prominence) / 0.038)
+        * unit((1150.0 - area) / 260.0)
+        * medium
+    )
+    coverage -= 0.071 * scattered
+    stretch += 0.027 * scattered
+    branch += 0.031 * scattered
+    # Limit the exposure of long routes leading into a dense city.
+    ring_limit = unit((pop - 4.6) / 1.2) * unit((inner - 0.26) / 0.10)
+    branch = min(branch, 0.043 + (1.0 - ring_limit) * 0.31)
+    # A continuous rail corridor is costly to replace. Off-centre peaks
+    # with long gaps can instead share the first few kilometres of a
+    # spoke. Trade some redundant track for that shorter common route.
+    spread = max(outer, diffuse) * (1 - 0.84 * radial)
+    commuter = unit((0.289 - prominence) / 0.065) * unit((outside - 0.213) / 0.146)
+    trunk = (1 - 0.90 * megacity) * (1 - 0.90 * metro) * (1 - separated) * medium
+    # When high-capacity regional routes become likely, preserve
+    # the original time and failure tolerances. Large through flows
+    # can make a superficially efficient spur expensive in a closure.
+    regional = unit((pop - 6.4) / 0.64)
+    trunk *= 1.0 - regional
+    # Use more single-connection track where density drops away
+    # from the centre, keeping more resilience on the busiest trips.
+    tail = min(1.0, 0.21 + 0.32 * spread + 0.76 * commuter)
+    branch += 0.041 * trunk * tail * unit((dx - 0.62) / 0.086)
+    stretch += 0.044 * trunk * (0.43 + 0.57 * tail) * (1 - 0.55 * compact_towns)
+    # In a small loose group of towns with a weak centre there may be
+    # no alternative to a long ride following a failure of a trunk.
+    # Keep a shorter fraction of the lines exposed to such failures.
+    dispersed = (unit((4.5 - pop) / 1.2) * unit((outside - 0.25) / 0.09)
+                 * unit((0.38 - inner) / 0.12)
+                 * unit((area - 330.0) / 160.0))
+    branch = min(branch, 0.052 + 0.20 * (1.0 - dispersed) ** 2)
+    # A 60 km window may cover only the fringe of a very large urban
+    # area. Don't treat a quiet origin and distant peaks as evidence of
+    # low demand if another centre is substantially busier than the
+    # origin. A cluster away from the middle can carry most of the trips.
+    # Check the first moment too. Two similar outlying towns on
+    # opposite sides of the window can still make a balanced system.
+    bias = unit((np.linalg.norm(w @ X) - 5.0) / 6.0)
+    if outside > 0.40 and len(ring) and bias > 0:
+        far_core = max((gaps < 10.0) @ w)
+        displaced = (bias * unit((outside - 0.40) / 0.18)
+                     * unit((far_core - inner - 0.05) / 0.135)
+                     * unit((far_core - 0.18) / 0.15))
+        coverage = max(coverage, 0.47 + 0.273 * displaced)
+        branch = min(branch, 0.032 + 0.22 * (1.0 - displaced) ** 2)
+        stretch = min(stretch, 1.39 + 0.24 * (1.0 - displaced))
+    # Treat the grid spacing as an empirical cue for the catchment
+    # target. Relax it gradually on wide, less concentrated layouts
+    # where servicing the outermost cells can require long detours.
+    # A dense core retains the original coverage reserve.
+    broad = unit((dx - 0.828) / 0.077) ** 2
+    wide = broad * (1.0 - compact) * unit((area - 190.0) / 155.0)
+    coverage -= wide * (0.085 + 0.42 * max(0.0, coverage - 0.54))
+    branch += wide * (0.108 - min(0.05, branch * 0.32))
+    stretch += 0.112 * wide
+    return max(0.47, coverage), min(0.252, branch), stretch
 
 
 def split_forks(V, E, weight):
@@ -996,6 +1106,11 @@ def free_ends(V, E, n, spatial, target):
     return junctions(V, E[active], n)
 
 
+def risk_budget(branch):
+    """Keep the slack for small bridge allowances proportionately small."""
+    return min(branch * 1.30 + 0.017, branch * 1.98 + 0.002)
+
+
 def rank_of(V, E, n, unit, spatial, target, goal, branch):
     use, critical, costs = responsibilities(V, E, n, unit)
     total = costs.sum()
@@ -1008,7 +1123,7 @@ def rank_of(V, E, n, unit, spatial, target, goal, branch):
             + 2600 * max(target - cover, 0)
             + 1320 * max(0.0, stretch - goal)
             + 14 * (stretch - goal)
-            + 325 * max(0.0, risk - (branch * 1.30 + 0.017))
+            + (325.0 if branch >= 0.004 else 1100.0) * max(0.0, risk - risk_budget(branch))
         ),
         stretch,
         risk,
@@ -1019,7 +1134,7 @@ def tidy(V, E, n, unit, spatial, target, goal, branch, seed):
     """Alternate between free moves and angular changes in well served areas."""
     value, detour, cut = rank_of(V, E, n, unit, spatial, target, goal, branch)
     detour_limit = max(goal, detour)
-    cut_limit = min(cut, branch * 1.30 + 0.017)
+    cut_limit = min(cut, risk_budget(branch))
     for step, (span, rad, price, cycles) in enumerate(
         [
             (1.58, 0.85, 1250.0, 390000),
